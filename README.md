@@ -72,6 +72,78 @@ docker build --target export --output type=local,dest=. .
 | `generated/` | copies of all of the above, in the same subfolders as in `thys/` |
 | `build/humble` | the model checker |
 
+### Using the libraries
+
+The two solvers compute `Pmin` and `Pmax` of `!avoid U target` on an MDP whose branch
+probabilities are intervals. The two `.h` headers declare their C entry points:
+
+```c
+void compute_II  (modest_size_t max_iters, modest_size_t n, modest_dec_t epsilon,
+                  modest_mdp_t *mdp, modest_ii_res_t *res);    /* modest_pmin_gs.h */
+void compute_pmax(modest_size_t max_iters, modest_size_t n, modest_dec_t epsilon,
+                  modest_mdp_t *mdp, modest_pmax_res_t *res);  /* modest_pmax_gs.h */
+```
+
+`modest_size_t` is `int64_t` and `modest_dec_t` is `double`.
+
+**Building.** Compile the `.ll` files with `clang -c`, and link
+[`wrapper/src/lib_isabelle_llvm.c`](wrapper/src/lib_isabelle_llvm.c), which provides
+`isabelle_llvm_calloc`, `isabelle_llvm_free` and the abort handlers. The two solvers define the
+same internal symbols. To link both into one program, give each its own copy of the support
+library and keep only its entry point global, as [wrapper/CMakeLists.txt](wrapper/CMakeLists.txt)
+does with `ld -r` and `objcopy --keep-global-symbol`. The code needs an AVX-512F CPU.
+
+**Parameters.**
+
+| parameter | meaning |
+| --- | --- |
+| `max_iters` | iteration limit |
+| `n` | number of states; must be at least 1 |
+| `epsilon` | precision: iteration stops once the bounds of state 0 are less than `epsilon` apart |
+| `mdp` | the MDP, in compressed sparse row form (below) |
+| `res` | filled in by the solver |
+
+The fields of `modest_mdp_t`:
+
+| field | length | content |
+| --- | --- | --- |
+| `states` | `n + 1` | the choices of state `s` are `states[s]` to `states[s+1] - 1` |
+| `transitions` | choices + 1 | the branches of choice `c` are `transitions[c]` to `transitions[c+1] - 1` |
+| `branches` | branches | the target state of each branch, below `n` |
+| `probabilities` | branches | the probability of each branch, as an interval `{lb, ub}` |
+| `avoid`, `target` | `(n + 63) / 64` | bitsets: state `s` is bit `s % 64` of word `s / 64` |
+
+**Preconditions.** The proofs assume a well-formed MDP:
+
+- `states` and `transitions` start at 0 and are strictly increasing, so every state has a choice
+  and every choice has a branch.
+- `avoid` and `target` are disjoint.
+- Each interval encloses the exact probability of its branch, and for each choice those exact
+  probabilities are positive and sum to 1. A plain `double` probability is sound only if it is
+  exact. A rational one has to be rounded outwards, lower bound down and upper bound up.
+
+**Results.**
+
+- `res->lbs` and `res->ubs` hold a lower and an upper bound on the probability of each state, and
+  `res->iterations` the number of iterations taken. The bounds are sound even when `max_iters` is
+  reached first; they are then just further apart.
+- `compute_II` indexes `lbs` and `ubs` by input state.
+- `compute_pmax` solves on the quotient by maximal end components. Its `lbs` and `ubs` have
+  `res->build.mecs.mec_count` entries, indexed by quotient state: the bounds of input state `s`
+  are at index `res->build.mecs.mec_of[s]`. Because of this, the `epsilon` test applies to
+  quotient state 0.
+- The solver allocates the result arrays with `calloc`.
+
+[wrapper/src/pmin_solver.cpp](wrapper/src/pmin_solver.cpp) and
+[wrapper/src/pmax_solver.cpp](wrapper/src/pmax_solver.cpp) show both calls.
+
+### Using the individual algorithms
+
+The standalone exports in `generated/` provide the building blocks of the solvers separately, each with its own header.
+`compute_II_min` and `compute_II_max` (`fpii/standalone/`) run interval iteration with the same parameters as above, but without the MEC quotient, and return the bounds per input state.
+`compute_MEC(n, mdp, res)` (`mec/standalone/`) and `compute_SCC(n, mdp, res)` (`Gabow_SCC/standalone/`) compute the maximal end components and the strongly connected components (Gabow's algorithm) of an MDP given without `probabilities`.
+They return the number of components and, for each state, the index of its component.
+
 ## Interactive proof mode
 
 To check the proofs interactively in jedit (vscode is possible as well):
